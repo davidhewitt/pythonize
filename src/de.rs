@@ -456,10 +456,10 @@ impl<'py> PySetAsSequence<'py> {
 
     /// Rejects elements the visitor did not consume, like `serde_json` does.
     fn end(&mut self) -> Result<()> {
-        if self.iter.next().is_none() {
-            Ok(())
-        } else {
-            Err(PythonizeError::msg("trailing elements in sequence"))
+        match self.iter.next() {
+            Some(Ok(_)) => Err(PythonizeError::msg("trailing elements in sequence")),
+            Some(Err(e)) => Err(e.into()),
+            None => Ok(()),
         }
     }
 }
