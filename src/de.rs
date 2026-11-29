@@ -1,5 +1,5 @@
 use pyo3::exceptions::PyKeyError;
-use pyo3::{Bound, intern, types::*};
+use pyo3::{Bound, CastIntoError, PyTypeInfo, intern, types::*};
 use serde::Deserialize;
 use serde::de::{self, IntoDeserializer};
 
@@ -223,11 +223,26 @@ impl<'de> de::Deserializer<'de> for &'_ mut Depythonizer<'_, '_> {
     where
         V: de::Visitor<'de>,
     {
-        if let Ok(b) = self.input.cast::<PyByteArray>() {
+        let obj = self.input;
+
+        if let Ok(b) = obj.cast::<PyBytes>() {
+            visitor.visit_bytes(b.as_bytes())
+        } else if let Ok(b) = obj.cast::<PyByteArray>() {
             visitor.visit_byte_buf(b.to_vec())
         } else {
-            let b = self.input.cast::<PyBytes>()?;
-            visitor.visit_bytes(b.as_bytes())
+            Err(CastIntoError::new(
+                obj.clone(),
+                PyTuple::new(
+                    obj.py(),
+                    [
+                        PyBytes::type_object(obj.py()),
+                        PyByteArray::type_object(obj.py()),
+                    ],
+                )
+                .unwrap()
+                .into_any(),
+            )
+            .into())
         }
     }
 
