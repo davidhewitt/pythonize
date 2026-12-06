@@ -8,7 +8,7 @@ workflows:
         - 'actions/checkout@v7.0.1'
         - 'actions/setup-python@v7.1.0'
         - 'codecov/codecov-action@v7.1.1'
-        - 'taiki-e/install-action@v2.90.10'
+        - 'taiki-e/install-action@v2.90.12'
         - 'zizmorcore/zizmor-action@v0.9.2'
     '.github/workflows/release.yml':
         - 'actions/checkout@v7.0.1'
@@ -58,9 +58,9 @@ dependencies:
         commit: 'sha1-d1527c8f67ef9af357290475d4af4b0fab8f12e0'
         owner_id: 580492
         repo_id: 298565987
-    'taiki-e/install-action@v2.90.10':
-        ref: 'v2.90.10'
-        commit: 'sha1-893d6ee8d714b6c7dfe2bcd94e5759e9a7958a7e'
+    'taiki-e/install-action@v2.90.12':
+        ref: 'v2.90.12'
+        commit: 'sha1-43dc658ea8a4fa76c68a84c0acd17c34169b6e2a'
         owner_id: 43724913
         repo_id: 442947557
     'zizmorcore/zizmor-action@v0.9.2':
