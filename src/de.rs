@@ -506,7 +506,7 @@ impl<'de> de::MapAccess<'de> for PyMappingAccess<'_> {
     }
 }
 
-/// Intermediate structure used to denote that `obj` is a dataclass with `fields`.
+/// Intermediate structure used to denote that `obj` is a dataclass instance.
 struct DataclassCandidate<'a, 'py> {
     obj: &'a Bound<'py, PyAny>,
 }
