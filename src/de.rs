@@ -1,5 +1,6 @@
 use pyo3::exceptions::PyKeyError;
-use pyo3::{Bound, intern, types::*};
+use pyo3::types::list::BoundListIterator;
+use pyo3::{Bound, CastIntoError, PyTypeInfo, intern, types::*};
 use serde::Deserialize;
 use serde::de::{self, IntoDeserializer};
 
@@ -223,8 +224,27 @@ impl<'de> de::Deserializer<'de> for &'_ mut Depythonizer<'_, '_> {
     where
         V: de::Visitor<'de>,
     {
-        let b = self.input.cast::<PyBytes>()?;
-        visitor.visit_bytes(b.as_bytes())
+        let obj = self.input;
+
+        if let Ok(b) = obj.cast::<PyBytes>() {
+            visitor.visit_bytes(b.as_bytes())
+        } else if let Ok(b) = obj.cast::<PyByteArray>() {
+            visitor.visit_byte_buf(b.to_vec())
+        } else {
+            Err(CastIntoError::new(
+                obj.clone(),
+                PyTuple::new(
+                    obj.py(),
+                    [
+                        PyBytes::type_object(obj.py()),
+                        PyByteArray::type_object(obj.py()),
+                    ],
+                )
+                .unwrap()
+                .into_any(),
+            )
+            .into())
+        }
     }
 
     fn deserialize_byte_buf<V>(self, visitor: V) -> Result<V::Value>
@@ -443,24 +463,15 @@ impl<'de> de::SeqAccess<'de> for PySetAsSequence<'_> {
 }
 
 struct PyMappingAccess<'py> {
-    keys: Bound<'py, PyList>,
-    values: Bound<'py, PyList>,
-    key_idx: usize,
-    val_idx: usize,
-    len: usize,
+    items: BoundListIterator<'py>,
+    current_value: Option<Bound<'py, PyAny>>,
 }
 
 impl<'py> PyMappingAccess<'py> {
     fn new(map: &Bound<'py, PyMapping>) -> Result<Self> {
-        let keys = map.keys()?;
-        let values = map.values()?;
-        let len = map.len()?;
         Ok(Self {
-            keys,
-            values,
-            key_idx: 0,
-            val_idx: 0,
-            len,
+            items: map.items()?.into_iter(),
+            current_value: None,
         })
     }
 }
@@ -472,23 +483,26 @@ impl<'de> de::MapAccess<'de> for PyMappingAccess<'_> {
     where
         K: de::DeserializeSeed<'de>,
     {
-        if self.key_idx < self.len {
-            let item = self.keys.get_item(self.key_idx)?;
-            self.key_idx += 1;
-            seed.deserialize(&mut Depythonizer::from_object(&item))
-                .map(Some)
-        } else {
-            Ok(None)
-        }
+        let Some(item) = self.items.next() else {
+            return Ok(None);
+        };
+
+        let (key, value): (Bound<'_, PyAny>, Bound<'_, PyAny>) = item.extract()?;
+
+        let key = seed.deserialize(&mut Depythonizer::from_object(&key))?;
+
+        self.current_value = Some(value);
+
+        Ok(Some(key))
     }
 
     fn next_value_seed<V>(&mut self, seed: V) -> Result<V::Value>
     where
         V: de::DeserializeSeed<'de>,
     {
-        let item = self.values.get_item(self.val_idx)?;
-        self.val_idx += 1;
-        seed.deserialize(&mut Depythonizer::from_object(&item))
+        let value = self.current_value.take().unwrap();
+
+        seed.deserialize(&mut Depythonizer::from_object(&value))
     }
 }
 
@@ -1000,7 +1014,16 @@ mod test {
     fn test_deserialize_bytes() {
         Python::attach(|py| {
             let obj = PyBytes::new(py, "hello".as_bytes());
-            let actual: Vec<u8> = depythonize(&obj).unwrap();
+            let actual: serde_bytes::ByteBuf = depythonize(&obj).unwrap();
+            assert_eq!(actual, b"hello");
+        })
+    }
+
+    #[test]
+    fn test_deserialize_bytearray() {
+        Python::attach(|py| {
+            let obj = PyByteArray::new(py, "hello".as_bytes());
+            let actual: serde_bytes::ByteBuf = depythonize(&obj).unwrap();
             assert_eq!(actual, b"hello");
         })
     }
