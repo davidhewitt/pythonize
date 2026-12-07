@@ -1,6 +1,6 @@
 use pyo3::exceptions::PyKeyError;
 use pyo3::types::list::BoundListIterator;
-use pyo3::{Bound, intern, types::*};
+use pyo3::{Bound, CastIntoError, PyTypeInfo, intern, types::*};
 use serde::Deserialize;
 use serde::de::{self, IntoDeserializer};
 
@@ -224,8 +224,27 @@ impl<'de> de::Deserializer<'de> for &'_ mut Depythonizer<'_, '_> {
     where
         V: de::Visitor<'de>,
     {
-        let b = self.input.cast::<PyBytes>()?;
-        visitor.visit_bytes(b.as_bytes())
+        let obj = self.input;
+
+        if let Ok(b) = obj.cast::<PyBytes>() {
+            visitor.visit_bytes(b.as_bytes())
+        } else if let Ok(b) = obj.cast::<PyByteArray>() {
+            visitor.visit_byte_buf(b.to_vec())
+        } else {
+            Err(CastIntoError::new(
+                obj.clone(),
+                PyTuple::new(
+                    obj.py(),
+                    [
+                        PyBytes::type_object(obj.py()),
+                        PyByteArray::type_object(obj.py()),
+                    ],
+                )
+                .unwrap()
+                .into_any(),
+            )
+            .into())
+        }
     }
 
     fn deserialize_byte_buf<V>(self, visitor: V) -> Result<V::Value>
@@ -997,7 +1016,16 @@ mod test {
     fn test_deserialize_bytes() {
         Python::attach(|py| {
             let obj = PyBytes::new(py, "hello".as_bytes());
-            let actual: Vec<u8> = depythonize(&obj).unwrap();
+            let actual: serde_bytes::ByteBuf = depythonize(&obj).unwrap();
+            assert_eq!(actual, b"hello");
+        })
+    }
+
+    #[test]
+    fn test_deserialize_bytearray() {
+        Python::attach(|py| {
+            let obj = PyByteArray::new(py, "hello".as_bytes());
+            let actual: serde_bytes::ByteBuf = depythonize(&obj).unwrap();
             assert_eq!(actual, b"hello");
         })
     }
