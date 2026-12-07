@@ -136,7 +136,7 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@v2.0.1
         with:
           components: llvm-tools-preview
-      - uses: taiki-e/install-action@v2.90.10
+      - uses: taiki-e/install-action@v2.90.12
         with:
           tool: cargo-llvm-cov
       - run: |
