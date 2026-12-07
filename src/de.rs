@@ -1,6 +1,6 @@
-use pyo3::exceptions::PyKeyError;
+use pyo3::sync::PyOnceLock;
 use pyo3::types::list::BoundListIterator;
-use pyo3::{Bound, CastIntoError, PyTypeInfo, intern, types::*};
+use pyo3::{Bound, CastIntoError, Py, PyTypeInfo, intern, types::*};
 use serde::Deserialize;
 use serde::de::{self, IntoDeserializer};
 
@@ -66,7 +66,7 @@ impl<'a, 'py> Depythonizer<'a, 'py> {
     }
 
     fn dataclass_access(&self) -> Result<Option<PyDataclassAccess<'py>>> {
-        let Some(dc) = DataclassCandidate::try_new(self.input) else {
+        let Some(dc) = DataclassCandidate::try_new(self.input)? else {
             return Ok(None);
         };
         PyDataclassAccess::new(dc).map(Some)
@@ -164,7 +164,7 @@ impl<'de> de::Deserializer<'de> for &'_ mut Depythonizer<'_, '_> {
             self.deserialize_tuple(obj.len()?, visitor)
         } else if obj.cast::<PyMapping>().is_ok() {
             self.deserialize_map(visitor)
-        } else if let Some(dc) = DataclassCandidate::try_new(obj) {
+        } else if let Some(dc) = DataclassCandidate::try_new(obj)? {
             visitor.visit_map(PyDataclassAccess::new(dc)?)
         } else {
             Err(obj.get_type().qualname().map_or_else(
@@ -512,12 +512,13 @@ struct DataclassCandidate<'a, 'py> {
 }
 
 impl<'a, 'py> DataclassCandidate<'a, 'py> {
-    fn try_new(obj: &'a Bound<'py, PyAny>) -> Option<Self> {
-        obj.getattr_opt(intern!(obj.py(), "__dataclass_fields__"))
-            .ok()
-            .flatten()?;
-
-        Some(Self { obj })
+    fn try_new(obj: &'a Bound<'py, PyAny>) -> Result<Option<Self>> {
+        let ty = obj.get_type();
+        if ty.hasattr(intern!(obj.py(), "__dataclass_fields__"))? {
+            Ok(Some(Self { obj }))
+        } else {
+            Ok(None)
+        }
     }
 }
 
@@ -529,11 +530,11 @@ struct PyDataclassAccess<'py> {
 
 impl<'py> PyDataclassAccess<'py> {
     fn new(dc: DataclassCandidate<'_, 'py>) -> Result<Self> {
-        let fields = dc
-            .obj
-            .py()
-            .import("dataclasses")?
-            .call_method1("fields", (dc.obj,))?
+        static FIELDS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+
+        let fields = FIELDS
+            .import(dc.obj.py(), "dataclasses", "fields")?
+            .call1((dc.obj,))?
             .try_iter()?;
 
         Ok(Self {
