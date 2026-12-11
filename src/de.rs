@@ -1,6 +1,6 @@
-use pyo3::exceptions::PyKeyError;
+use pyo3::sync::PyOnceLock;
 use pyo3::types::list::BoundListIterator;
-use pyo3::{Bound, CastIntoError, PyTypeInfo, intern, types::*};
+use pyo3::{Bound, CastIntoError, Py, PyTypeInfo, intern, types::*};
 use serde::Deserialize;
 use serde::de::{self, IntoDeserializer};
 
@@ -66,7 +66,7 @@ impl<'a, 'py> Depythonizer<'a, 'py> {
     }
 
     fn dataclass_access(&self) -> Result<Option<PyDataclassAccess<'py>>> {
-        let Some(dc) = DataclassCandidate::try_new(self.input) else {
+        let Some(dc) = DataclassCandidate::try_new(self.input)? else {
             return Ok(None);
         };
         PyDataclassAccess::new(dc).map(Some)
@@ -164,7 +164,7 @@ impl<'de> de::Deserializer<'de> for &'_ mut Depythonizer<'_, '_> {
             self.deserialize_tuple(obj.len()?, visitor)
         } else if obj.cast::<PyMapping>().is_ok() {
             self.deserialize_map(visitor)
-        } else if let Some(dc) = DataclassCandidate::try_new(obj) {
+        } else if let Some(dc) = DataclassCandidate::try_new(obj)? {
             visitor.visit_map(PyDataclassAccess::new(dc)?)
         } else {
             Err(obj.get_type().qualname().map_or_else(
@@ -506,44 +506,41 @@ impl<'de> de::MapAccess<'de> for PyMappingAccess<'_> {
     }
 }
 
-/// Intermediate structure used to denote that `obj` is a dataclass with `fields`.
+/// Intermediate structure used to denote that `obj` is a dataclass instance.
 struct DataclassCandidate<'a, 'py> {
     obj: &'a Bound<'py, PyAny>,
-    fields: Bound<'py, PyAny>,
 }
 
 impl<'a, 'py> DataclassCandidate<'a, 'py> {
-    fn try_new(obj: &'a Bound<'py, PyAny>) -> Option<Self> {
-        let fields = obj
-            .getattr_opt(intern!(obj.py(), "__dataclass_fields__"))
-            .ok()
-            .flatten()?;
-        Some(Self { obj, fields })
+    fn try_new(obj: &'a Bound<'py, PyAny>) -> Result<Option<Self>> {
+        let ty = obj.get_type();
+        if ty.hasattr(intern!(obj.py(), "__dataclass_fields__"))? {
+            Ok(Some(Self { obj }))
+        } else {
+            Ok(None)
+        }
     }
 }
 
 struct PyDataclassAccess<'py> {
-    fields: Bound<'py, PyList>,
-    dict: Bound<'py, PyDict>,
-    field_idx: usize,
-    val_idx: usize,
-    len: usize,
+    obj: Bound<'py, PyAny>,
+    fields: Bound<'py, PyIterator>,
+    current_name: Option<Bound<'py, PyString>>,
 }
 
 impl<'py> PyDataclassAccess<'py> {
     fn new(dc: DataclassCandidate<'_, 'py>) -> Result<Self> {
-        let fields = dc.fields.cast::<PyDict>()?.keys();
-        let dict = dc
-            .obj
-            .getattr(intern!(dc.obj.py(), "__dict__"))?
-            .cast_into()?;
-        let len = fields.len();
+        static FIELDS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+
+        let fields = FIELDS
+            .import(dc.obj.py(), "dataclasses", "fields")?
+            .call1((dc.obj,))?
+            .try_iter()?;
+
         Ok(Self {
+            obj: dc.obj.clone(),
             fields,
-            dict,
-            field_idx: 0,
-            val_idx: 0,
-            len,
+            current_name: None,
         })
     }
 }
@@ -555,26 +552,28 @@ impl<'de> de::MapAccess<'de> for PyDataclassAccess<'_> {
     where
         K: de::DeserializeSeed<'de>,
     {
-        if self.field_idx < self.len {
-            let item = self.fields.get_item(self.field_idx)?;
-            self.field_idx += 1;
-            seed.deserialize(&mut Depythonizer::from_object(&item))
-                .map(Some)
-        } else {
-            Ok(None)
-        }
+        let Some(field) = self.fields.next().transpose()? else {
+            return Ok(None);
+        };
+
+        let name = field
+            .getattr(intern!(self.obj.py(), "name"))?
+            .cast_into::<PyString>()?;
+
+        let key = seed.deserialize(&mut Depythonizer::from_object(name.as_any()))?;
+
+        self.current_name = Some(name);
+
+        Ok(Some(key))
     }
 
     fn next_value_seed<V>(&mut self, seed: V) -> Result<V::Value>
     where
         V: de::DeserializeSeed<'de>,
     {
-        let key = self.fields.get_item(self.val_idx)?;
-        let value = self
-            .dict
-            .get_item(&key)?
-            .ok_or_else(|| PyKeyError::new_err(key.unbind()))?;
-        self.val_idx += 1;
+        let name = self.current_name.take().unwrap();
+        let value = self.obj.getattr(&name)?;
+
         seed.deserialize(&mut Depythonizer::from_object(&value))
     }
 }
@@ -1163,6 +1162,45 @@ point = Point(1, 2, 3)";
                 *err.inner,
                 ErrorImpl::Message(msg) if msg == "unknown field `z`, expected `x` or `y`"
             ));
+        });
+    }
+
+    #[test]
+    fn test_dataclass_slots() {
+        let code = c"\
+from dataclasses import dataclass
+
+@dataclass(slots=True)
+class Point:
+    x: int
+    y: int
+
+point = Point(1, 2)";
+
+        #[derive(Debug, Deserialize, PartialEq)]
+        struct Point {
+            x: i32,
+            y: i32,
+        }
+
+        let expected = Point { x: 1, y: 2 };
+        let expected_json = json!({"x": 1, "y": 2});
+
+        Python::attach(|py| {
+            // `dataclass(slots=True)` requires Python 3.10
+            if py.version_info() < (3, 10) {
+                return;
+            }
+
+            let locals = PyDict::new(py);
+            py.run(code, None, Some(&locals)).unwrap();
+            let obj = locals.get_item("point").unwrap().unwrap();
+            test_de_with_obj(&obj, &expected, &expected_json);
+
+            let map: HashMap<String, i32> = depythonize(&obj).unwrap();
+            assert_eq!(map.len(), 2);
+            assert_eq!(*map.get("x").unwrap(), 1);
+            assert_eq!(*map.get("y").unwrap(), 2);
         });
     }
 }
