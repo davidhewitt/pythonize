@@ -1187,6 +1187,11 @@ point = Point(1, 2)";
         let expected_json = json!({"x": 1, "y": 2});
 
         Python::attach(|py| {
+            // `dataclass(slots=True)` requires Python 3.10
+            if py.version_info() < (3, 10) {
+                return;
+            }
+
             let locals = PyDict::new(py);
             py.run(code, None, Some(&locals)).unwrap();
             let obj = locals.get_item("point").unwrap().unwrap();
