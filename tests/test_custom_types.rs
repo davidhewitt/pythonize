@@ -56,7 +56,7 @@ impl PythonizeListType for CustomList {
 }
 
 struct PythonizeCustomList;
-impl<'py> PythonizeTypes for PythonizeCustomList {
+impl PythonizeTypes for PythonizeCustomList {
     type Map = PyDict;
     type NamedMap = PythonizeUnnamedMappingAdapter<PyDict>;
     type List = CustomList;
@@ -103,6 +103,10 @@ impl CustomDict {
     fn values(&self) -> Vec<Py<PyAny>> {
         self.items.values().cloned().collect()
     }
+
+    fn items(&self) -> Vec<(&String, Py<PyAny>)> {
+        self.items.iter().map(|(k, v)| (k, v.clone())).collect()
+    }
 }
 
 impl PythonizeMappingType for CustomDict {
@@ -131,7 +135,7 @@ impl PythonizeMappingType for CustomDict {
 }
 
 struct PythonizeCustomDict;
-impl<'py> PythonizeTypes for PythonizeCustomDict {
+impl PythonizeTypes for PythonizeCustomDict {
     type Map = CustomDict;
     type NamedMap = PythonizeUnnamedMappingAdapter<CustomDict>;
     type List = PyTuple;
@@ -215,6 +219,10 @@ impl NamedCustomDict {
     fn values(&self) -> Vec<Py<PyAny>> {
         self.items.values().cloned().collect()
     }
+
+    fn items(&self) -> Vec<(&String, Py<PyAny>)> {
+        self.items.iter().map(|(k, v)| (k, v.clone())).collect()
+    }
 }
 
 impl PythonizeNamedMappingType for NamedCustomDict {
@@ -248,7 +256,7 @@ impl PythonizeNamedMappingType for NamedCustomDict {
 }
 
 struct PythonizeNamedCustomDict;
-impl<'py> PythonizeTypes for PythonizeNamedCustomDict {
+impl PythonizeTypes for PythonizeNamedCustomDict {
     type Map = CustomDict;
     type NamedMap = NamedCustomDict;
     type List = PyTuple;

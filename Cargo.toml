@@ -6,7 +6,6 @@ edition = "2024"
 rust-version = "1.85"
 license = "MIT"
 description = "Serde Serializer & Deserializer from Rust <--> Python, backed by PyO3."
-homepage = "https://github.com/davidhewitt/pythonize"
 repository = "https://github.com/davidhewitt/pythonize"
 documentation = "https://docs.rs/crate/pythonize/"
 

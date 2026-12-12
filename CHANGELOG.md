@@ -1,5 +1,8 @@
 ## Unreleased
 
+- Fix deserializing `bytearray` to bytes-like Rust types.
+- Fix deserializing mappings whose `keys()` and `values()` are not in the same order.
+- Support deserializing `dataclass` instances with `slots=True`.
 - Reject sequences and mappings that the visitor did not fully consume.
 
 ## 0.30.0 - 2026-11-10

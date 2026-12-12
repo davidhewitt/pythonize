@@ -1,5 +1,6 @@
-use pyo3::exceptions::PyKeyError;
-use pyo3::{Bound, intern, types::*};
+use pyo3::sync::PyOnceLock;
+use pyo3::types::list::BoundListIterator;
+use pyo3::{Bound, CastIntoError, Py, PyTypeInfo, intern, types::*};
 use serde::Deserialize;
 use serde::de::{self, IntoDeserializer};
 
@@ -65,7 +66,7 @@ impl<'a, 'py> Depythonizer<'a, 'py> {
     }
 
     fn dataclass_access(&self) -> Result<Option<PyDataclassAccess<'py>>> {
-        let Some(dc) = DataclassCandidate::try_new(self.input) else {
+        let Some(dc) = DataclassCandidate::try_new(self.input)? else {
             return Ok(None);
         };
         PyDataclassAccess::new(dc).map(Some)
@@ -163,7 +164,7 @@ impl<'de> de::Deserializer<'de> for &'_ mut Depythonizer<'_, '_> {
             self.deserialize_tuple(obj.len()?, visitor)
         } else if obj.cast::<PyMapping>().is_ok() {
             self.deserialize_map(visitor)
-        } else if let Some(dc) = DataclassCandidate::try_new(obj) {
+        } else if let Some(dc) = DataclassCandidate::try_new(obj)? {
             let mut map = PyDataclassAccess::new(dc)?;
             let value = visitor.visit_map(&mut map)?;
             map.end()?;
@@ -226,8 +227,27 @@ impl<'de> de::Deserializer<'de> for &'_ mut Depythonizer<'_, '_> {
     where
         V: de::Visitor<'de>,
     {
-        let b = self.input.cast::<PyBytes>()?;
-        visitor.visit_bytes(b.as_bytes())
+        let obj = self.input;
+
+        if let Ok(b) = obj.cast::<PyBytes>() {
+            visitor.visit_bytes(b.as_bytes())
+        } else if let Ok(b) = obj.cast::<PyByteArray>() {
+            visitor.visit_byte_buf(b.to_vec())
+        } else {
+            Err(CastIntoError::new(
+                obj.clone(),
+                PyTuple::new(
+                    obj.py(),
+                    [
+                        PyBytes::type_object(obj.py()),
+                        PyByteArray::type_object(obj.py()),
+                    ],
+                )
+                .unwrap()
+                .into_any(),
+            )
+            .into())
+        }
     }
 
     fn deserialize_byte_buf<V>(self, visitor: V) -> Result<V::Value>
@@ -481,30 +501,21 @@ impl<'de> de::SeqAccess<'de> for PySetAsSequence<'_> {
 }
 
 struct PyMappingAccess<'py> {
-    keys: Bound<'py, PyList>,
-    values: Bound<'py, PyList>,
-    key_idx: usize,
-    val_idx: usize,
-    len: usize,
+    items: BoundListIterator<'py>,
+    current_value: Option<Bound<'py, PyAny>>,
 }
 
 impl<'py> PyMappingAccess<'py> {
     fn new(map: &Bound<'py, PyMapping>) -> Result<Self> {
-        let keys = map.keys()?;
-        let values = map.values()?;
-        let len = map.len()?;
         Ok(Self {
-            keys,
-            values,
-            key_idx: 0,
-            val_idx: 0,
-            len,
+            items: map.items()?.into_iter(),
+            current_value: None,
         })
     }
 
     /// Rejects elements the visitor did not consume, like `serde_json` does.
     fn end(&mut self) -> Result<()> {
-        if self.key_idx >= self.len {
+        if self.items.next().is_none() {
             Ok(())
         } else {
             Err(PythonizeError::msg("trailing entries in map"))
@@ -519,73 +530,73 @@ impl<'de> de::MapAccess<'de> for PyMappingAccess<'_> {
     where
         K: de::DeserializeSeed<'de>,
     {
-        if self.key_idx < self.len {
-            let item = self.keys.get_item(self.key_idx)?;
-            self.key_idx += 1;
-            seed.deserialize(&mut Depythonizer::from_object(&item))
-                .map(Some)
-        } else {
-            Ok(None)
-        }
+        let Some(item) = self.items.next() else {
+            return Ok(None);
+        };
+
+        let (key, value): (Bound<'_, PyAny>, Bound<'_, PyAny>) = item.extract()?;
+
+        let key = seed.deserialize(&mut Depythonizer::from_object(&key))?;
+
+        self.current_value = Some(value);
+
+        Ok(Some(key))
     }
 
     fn next_value_seed<V>(&mut self, seed: V) -> Result<V::Value>
     where
         V: de::DeserializeSeed<'de>,
     {
-        let item = self.values.get_item(self.val_idx)?;
-        self.val_idx += 1;
-        seed.deserialize(&mut Depythonizer::from_object(&item))
+        let value = self.current_value.take().unwrap();
+
+        seed.deserialize(&mut Depythonizer::from_object(&value))
     }
 }
 
-/// Intermediate structure used to denote that `obj` is a dataclass with `fields`.
+/// Intermediate structure used to denote that `obj` is a dataclass instance.
 struct DataclassCandidate<'a, 'py> {
     obj: &'a Bound<'py, PyAny>,
-    fields: Bound<'py, PyAny>,
 }
 
 impl<'a, 'py> DataclassCandidate<'a, 'py> {
-    fn try_new(obj: &'a Bound<'py, PyAny>) -> Option<Self> {
-        let fields = obj
-            .getattr_opt(intern!(obj.py(), "__dataclass_fields__"))
-            .ok()
-            .flatten()?;
-        Some(Self { obj, fields })
+    fn try_new(obj: &'a Bound<'py, PyAny>) -> Result<Option<Self>> {
+        let ty = obj.get_type();
+        if ty.hasattr(intern!(obj.py(), "__dataclass_fields__"))? {
+            Ok(Some(Self { obj }))
+        } else {
+            Ok(None)
+        }
     }
 }
 
 struct PyDataclassAccess<'py> {
-    fields: Bound<'py, PyList>,
-    dict: Bound<'py, PyDict>,
-    field_idx: usize,
-    val_idx: usize,
-    len: usize,
+    obj: Bound<'py, PyAny>,
+    fields: Bound<'py, PyIterator>,
+    current_name: Option<Bound<'py, PyString>>,
 }
 
 impl<'py> PyDataclassAccess<'py> {
     fn new(dc: DataclassCandidate<'_, 'py>) -> Result<Self> {
-        let fields = dc.fields.cast::<PyDict>()?.keys();
-        let dict = dc
-            .obj
-            .getattr(intern!(dc.obj.py(), "__dict__"))?
-            .cast_into()?;
-        let len = fields.len();
+        static FIELDS: PyOnceLock<Py<PyAny>> = PyOnceLock::new();
+
+        let fields = FIELDS
+            .import(dc.obj.py(), "dataclasses", "fields")?
+            .call1((dc.obj,))?
+            .try_iter()?;
+
         Ok(Self {
+            obj: dc.obj.clone(),
             fields,
-            dict,
-            field_idx: 0,
-            val_idx: 0,
-            len,
+            current_name: None,
         })
     }
 
     /// Rejects elements the visitor did not consume, like `serde_json` does.
     fn end(&mut self) -> Result<()> {
-        if self.field_idx >= self.len {
-            Ok(())
-        } else {
-            Err(PythonizeError::msg("trailing entries in map"))
+        match self.fields.next() {
+            Some(Ok(_)) => Err(PythonizeError::msg("trailing entries in map")),
+            Some(Err(e)) => Err(e.into()),
+            None => Ok(()),
         }
     }
 }
@@ -597,26 +608,28 @@ impl<'de> de::MapAccess<'de> for PyDataclassAccess<'_> {
     where
         K: de::DeserializeSeed<'de>,
     {
-        if self.field_idx < self.len {
-            let item = self.fields.get_item(self.field_idx)?;
-            self.field_idx += 1;
-            seed.deserialize(&mut Depythonizer::from_object(&item))
-                .map(Some)
-        } else {
-            Ok(None)
-        }
+        let Some(field) = self.fields.next().transpose()? else {
+            return Ok(None);
+        };
+
+        let name = field
+            .getattr(intern!(self.obj.py(), "name"))?
+            .cast_into::<PyString>()?;
+
+        let key = seed.deserialize(&mut Depythonizer::from_object(name.as_any()))?;
+
+        self.current_name = Some(name);
+
+        Ok(Some(key))
     }
 
     fn next_value_seed<V>(&mut self, seed: V) -> Result<V::Value>
     where
         V: de::DeserializeSeed<'de>,
     {
-        let key = self.fields.get_item(self.val_idx)?;
-        let value = self
-            .dict
-            .get_item(&key)?
-            .ok_or_else(|| PyKeyError::new_err(key.unbind()))?;
-        self.val_idx += 1;
+        let name = self.current_name.take().unwrap();
+        let value = self.obj.getattr(&name)?;
+
         seed.deserialize(&mut Depythonizer::from_object(&value))
     }
 }
@@ -1064,7 +1077,16 @@ mod test {
     fn test_deserialize_bytes() {
         Python::attach(|py| {
             let obj = PyBytes::new(py, "hello".as_bytes());
-            let actual: Vec<u8> = depythonize(&obj).unwrap();
+            let actual: serde_bytes::ByteBuf = depythonize(&obj).unwrap();
+            assert_eq!(actual, b"hello");
+        })
+    }
+
+    #[test]
+    fn test_deserialize_bytearray() {
+        Python::attach(|py| {
+            let obj = PyByteArray::new(py, "hello".as_bytes());
+            let actual: serde_bytes::ByteBuf = depythonize(&obj).unwrap();
             assert_eq!(actual, b"hello");
         })
     }
@@ -1269,6 +1291,45 @@ class Point:
                     "{code:?}"
                 );
             }
+        });
+    }
+
+    #[test]
+    fn test_dataclass_slots() {
+        let code = c"\
+from dataclasses import dataclass
+
+@dataclass(slots=True)
+class Point:
+    x: int
+    y: int
+
+point = Point(1, 2)";
+
+        #[derive(Debug, Deserialize, PartialEq)]
+        struct Point {
+            x: i32,
+            y: i32,
+        }
+
+        let expected = Point { x: 1, y: 2 };
+        let expected_json = json!({"x": 1, "y": 2});
+
+        Python::attach(|py| {
+            // `dataclass(slots=True)` requires Python 3.10
+            if py.version_info() < (3, 10) {
+                return;
+            }
+
+            let locals = PyDict::new(py);
+            py.run(code, None, Some(&locals)).unwrap();
+            let obj = locals.get_item("point").unwrap().unwrap();
+            test_de_with_obj(&obj, &expected, &expected_json);
+
+            let map: HashMap<String, i32> = depythonize(&obj).unwrap();
+            assert_eq!(map.len(), 2);
+            assert_eq!(*map.get("x").unwrap(), 1);
+            assert_eq!(*map.get("y").unwrap(), 2);
         });
     }
 }
