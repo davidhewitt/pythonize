@@ -515,7 +515,7 @@ impl<'py> PyMappingAccess<'py> {
 
     /// Rejects elements the visitor did not consume, like `serde_json` does.
     fn end(mut self) -> Result<()> {
-        if self.items.next().is_none() {
+        if self.current_value.is_none() && self.items.next().is_none() {
             Ok(())
         } else {
             Err(PythonizeError::msg("trailing entries in map"))
@@ -593,10 +593,10 @@ impl<'py> PyDataclassAccess<'py> {
 
     /// Rejects elements the visitor did not consume, like `serde_json` does.
     fn end(mut self) -> Result<()> {
-        match self.fields.next() {
-            Some(Ok(_)) => Err(PythonizeError::msg("trailing entries in map")),
-            Some(Err(e)) => Err(e.into()),
-            None => Ok(()),
+        if self.current_name.is_none() && self.fields.next().is_none() {
+            Ok(())
+        } else {
+            Err(PythonizeError::msg("trailing entries in map"))
         }
     }
 }
