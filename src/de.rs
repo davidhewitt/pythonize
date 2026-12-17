@@ -165,7 +165,10 @@ impl<'de> de::Deserializer<'de> for &'_ mut Depythonizer<'_, '_> {
         } else if obj.cast::<PyMapping>().is_ok() {
             self.deserialize_map(visitor)
         } else if let Some(dc) = DataclassCandidate::try_new(obj)? {
-            visitor.visit_map(PyDataclassAccess::new(dc)?)
+            let mut map = PyDataclassAccess::new(dc)?;
+            let value = visitor.visit_map(&mut map)?;
+            map.end()?;
+            Ok(value)
         } else {
             Err(obj.get_type().qualname().map_or_else(
                 |_| PythonizeError::unsupported_type("unknown"),
@@ -295,12 +298,18 @@ impl<'de> de::Deserializer<'de> for &'_ mut Depythonizer<'_, '_> {
         V: de::Visitor<'de>,
     {
         match self.sequence_access(None) {
-            Ok(seq) => visitor.visit_seq(seq),
+            Ok(mut seq) => {
+                let value = visitor.visit_seq(&mut seq)?;
+                seq.end()?;
+                Ok(value)
+            }
             Err(e) => {
                 // we allow sets to be deserialized as sequences, so try that
                 if matches!(*e.inner, ErrorImpl::UnexpectedType(_)) {
-                    if let Ok(set) = self.set_access() {
-                        return visitor.visit_seq(set);
+                    if let Ok(mut set) = self.set_access() {
+                        let value = visitor.visit_seq(&mut set)?;
+                        set.end()?;
+                        return Ok(value);
                     }
                 }
                 Err(e)
@@ -312,7 +321,10 @@ impl<'de> de::Deserializer<'de> for &'_ mut Depythonizer<'_, '_> {
     where
         V: de::Visitor<'de>,
     {
-        visitor.visit_seq(self.sequence_access(Some(len))?)
+        let mut seq = self.sequence_access(Some(len))?;
+        let value = visitor.visit_seq(&mut seq)?;
+        seq.end()?;
+        Ok(value)
     }
 
     fn deserialize_tuple_struct<V>(
@@ -324,18 +336,26 @@ impl<'de> de::Deserializer<'de> for &'_ mut Depythonizer<'_, '_> {
     where
         V: de::Visitor<'de>,
     {
-        visitor.visit_seq(self.sequence_access(Some(len))?)
+        let mut seq = self.sequence_access(Some(len))?;
+        let value = visitor.visit_seq(&mut seq)?;
+        seq.end()?;
+        Ok(value)
     }
 
     fn deserialize_map<V>(self, visitor: V) -> Result<V::Value>
     where
         V: de::Visitor<'de>,
     {
-        if let Some(dc_access) = self.dataclass_access()? {
-            return visitor.visit_map(dc_access);
+        if let Some(mut map) = self.dataclass_access()? {
+            let value = visitor.visit_map(&mut map)?;
+            map.end()?;
+            return Ok(value);
         }
 
-        visitor.visit_map(self.dict_access()?)
+        let mut map = self.dict_access()?;
+        let value = visitor.visit_map(&mut map)?;
+        map.end()?;
+        Ok(value)
     }
 
     fn deserialize_struct<V>(
@@ -408,6 +428,17 @@ impl<'a, 'py> PySequenceAccess<'a, 'py> {
     fn new(seq: &'a Bound<'py, PySequence>, len: usize) -> Self {
         Self { seq, index: 0, len }
     }
+
+    /// Rejects elements the visitor did not consume, like `serde_json` does.
+    fn end(self) -> Result<()> {
+        if self.index >= self.len {
+            Ok(())
+        } else {
+            Err(PythonizeError::msg(
+                "not all sequence elements were consumed",
+            ))
+        }
+    }
 }
 
 impl<'de> de::SeqAccess<'de> for PySequenceAccess<'_, '_> {
@@ -444,6 +475,15 @@ impl<'py> PySetAsSequence<'py> {
             iter: PyIterator::from_object(set).expect("frozenset is always iterable"),
         }
     }
+
+    /// Rejects elements the visitor did not consume, like `serde_json` does.
+    fn end(mut self) -> Result<()> {
+        match self.iter.next() {
+            Some(Ok(_)) => Err(PythonizeError::msg("not all set elements were consumed")),
+            Some(Err(e)) => Err(e.into()),
+            None => Ok(()),
+        }
+    }
 }
 
 impl<'de> de::SeqAccess<'de> for PySetAsSequence<'_> {
@@ -473,6 +513,15 @@ impl<'py> PyMappingAccess<'py> {
             items: map.items()?.into_iter(),
             current_value: None,
         })
+    }
+
+    /// Rejects elements the visitor did not consume, like `serde_json` does.
+    fn end(mut self) -> Result<()> {
+        if self.current_value.is_none() && self.items.next().is_none() {
+            Ok(())
+        } else {
+            Err(PythonizeError::msg("not all mapping entries were consumed"))
+        }
     }
 }
 
@@ -542,6 +591,17 @@ impl<'py> PyDataclassAccess<'py> {
             fields,
             current_name: None,
         })
+    }
+
+    /// Rejects elements the visitor did not consume, like `serde_json` does.
+    fn end(mut self) -> Result<()> {
+        if self.current_name.is_none() && self.fields.next().is_none() {
+            Ok(())
+        } else {
+            Err(PythonizeError::msg(
+                "not all dataclass fields were consumed",
+            ))
+        }
     }
 }
 
@@ -625,14 +685,20 @@ impl<'de> de::VariantAccess<'de> for PyEnumAccess<'_, '_> {
     where
         V: de::Visitor<'de>,
     {
-        visitor.visit_seq(self.de.sequence_access(Some(len))?)
+        let mut seq = self.de.sequence_access(Some(len))?;
+        let value = visitor.visit_seq(&mut seq)?;
+        seq.end()?;
+        Ok(value)
     }
 
     fn struct_variant<V>(self, _fields: &'static [&'static str], visitor: V) -> Result<V::Value>
     where
         V: de::Visitor<'de>,
     {
-        visitor.visit_map(self.de.dict_access()?)
+        let mut map = self.de.dict_access()?;
+        let value = visitor.visit_map(&mut map)?;
+        map.end()?;
+        Ok(value)
     }
 }
 
@@ -1162,6 +1228,233 @@ point = Point(1, 2, 3)";
                 *err.inner,
                 ErrorImpl::Message(msg) if msg == "unknown field `z`, expected `x` or `y`"
             ));
+        });
+    }
+
+    /// What the test visitor does with the elements or entries it is given.
+    #[derive(Clone, Copy)]
+    enum TestVisitor {
+        /// Returns an error without reading anything.
+        Fails,
+        /// Reads one sequence element or one map entry, then stops.
+        ReadsOne,
+        /// Reads one map key, but not its value, then stops.
+        ReadsKey,
+    }
+
+    impl<'de> de::Visitor<'de> for TestVisitor {
+        type Value = ();
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a sequence or map")
+        }
+
+        fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<(), A::Error> {
+            match self {
+                TestVisitor::Fails => Err(de::Error::custom("visitor failed")),
+                _ => seq.next_element::<de::IgnoredAny>().map(drop),
+            }
+        }
+
+        fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> std::result::Result<(), A::Error> {
+            match self {
+                TestVisitor::Fails => Err(de::Error::custom("visitor failed")),
+                TestVisitor::ReadsOne => {
+                    map.next_entry::<de::IgnoredAny, de::IgnoredAny>().map(drop)
+                }
+                TestVisitor::ReadsKey => map.next_key::<de::IgnoredAny>().map(drop),
+            }
+        }
+    }
+
+    /// Reads any single-variant enum, and hands its tuple or struct variant to the inner visitor.
+    enum VariantVisitor {
+        Tuple(TestVisitor),
+        Struct(TestVisitor),
+    }
+
+    impl<'de> de::Visitor<'de> for VariantVisitor {
+        type Value = ();
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an enum")
+        }
+
+        fn visit_enum<A: de::EnumAccess<'de>>(self, data: A) -> std::result::Result<(), A::Error> {
+            let (_, variant) = data.variant::<de::IgnoredAny>()?;
+            match self {
+                VariantVisitor::Tuple(visitor) => {
+                    de::VariantAccess::tuple_variant(variant, 2, visitor)
+                }
+                VariantVisitor::Struct(visitor) => {
+                    de::VariantAccess::struct_variant(variant, &[], visitor)
+                }
+            }
+        }
+    }
+
+    /// A `Deserializer` method to drive the test visitor through.
+    /// The tuple-like ones expect exactly two elements.
+    type Entry = fn(&mut Depythonizer<'_, '_>, TestVisitor) -> Result<()>;
+
+    fn any(d: &mut Depythonizer<'_, '_>, v: TestVisitor) -> Result<()> {
+        de::Deserializer::deserialize_any(d, v)
+    }
+    fn seq(d: &mut Depythonizer<'_, '_>, v: TestVisitor) -> Result<()> {
+        de::Deserializer::deserialize_seq(d, v)
+    }
+    fn tuple_struct(d: &mut Depythonizer<'_, '_>, v: TestVisitor) -> Result<()> {
+        de::Deserializer::deserialize_tuple_struct(d, "T", 2, v)
+    }
+    fn map(d: &mut Depythonizer<'_, '_>, v: TestVisitor) -> Result<()> {
+        de::Deserializer::deserialize_map(d, v)
+    }
+    fn tuple_variant(d: &mut Depythonizer<'_, '_>, v: TestVisitor) -> Result<()> {
+        de::Deserializer::deserialize_enum(d, "E", &[], VariantVisitor::Tuple(v))
+    }
+    fn struct_variant(d: &mut Depythonizer<'_, '_>, v: TestVisitor) -> Result<()> {
+        de::Deserializer::deserialize_enum(d, "E", &[], VariantVisitor::Struct(v))
+    }
+
+    /// Deserializes the Python expression `code` through `entry` with `visitor`.
+    /// `code` can use the dataclasses `Point(x, y)` and `Single(x)`.
+    fn run(code: &CStr, entry: Entry, visitor: TestVisitor) -> std::result::Result<(), String> {
+        let classes = c"\
+from dataclasses import dataclass
+
+@dataclass
+class Point:
+    x: int
+    y: int
+
+@dataclass
+class Single:
+    x: int
+";
+        Python::attach(|py| {
+            let locals = PyDict::new(py);
+            py.run(classes, None, Some(&locals)).unwrap();
+            let obj = py.eval(code, None, Some(&locals)).unwrap();
+            entry(&mut Depythonizer::from_object(&obj), visitor).map_err(|e| e.to_string())
+        })
+    }
+
+    #[test]
+    fn test_leftover_sequence_elements_are_rejected() {
+        use TestVisitor::ReadsOne;
+        assert_eq!(run(c"[1]", seq, ReadsOne), Ok(()));
+        assert_eq!(
+            run(c"[1, 2]", seq, ReadsOne),
+            Err("not all sequence elements were consumed".into())
+        );
+        assert_eq!(
+            run(c"[1, 2]", any, ReadsOne),
+            Err("not all sequence elements were consumed".into())
+        );
+        assert_eq!(
+            run(c"[1, 2]", tuple_struct, ReadsOne),
+            Err("not all sequence elements were consumed".into())
+        );
+        assert_eq!(
+            run(c"{'E': [1, 2]}", tuple_variant, ReadsOne),
+            Err("not all sequence elements were consumed".into())
+        );
+        assert_eq!(
+            run(c"{1, 2}", seq, ReadsOne),
+            Err("not all set elements were consumed".into())
+        );
+    }
+
+    #[test]
+    fn test_leftover_mapping_entries_are_rejected() {
+        use TestVisitor::ReadsOne;
+        assert_eq!(run(c"{'a': 1}", map, ReadsOne), Ok(()));
+        assert_eq!(
+            run(c"{'a': 1, 'b': 2}", map, ReadsOne),
+            Err("not all mapping entries were consumed".into())
+        );
+        assert_eq!(
+            run(c"{'a': 1, 'b': 2}", any, ReadsOne),
+            Err("not all mapping entries were consumed".into())
+        );
+        assert_eq!(
+            run(c"{'E': {'a': 1, 'b': 2}}", struct_variant, ReadsOne),
+            Err("not all mapping entries were consumed".into())
+        );
+        assert_eq!(run(c"Single(1)", map, ReadsOne), Ok(()));
+        assert_eq!(
+            run(c"Point(1, 2)", map, ReadsOne),
+            Err("not all dataclass fields were consumed".into())
+        );
+        assert_eq!(
+            run(c"Point(1, 2)", any, ReadsOne),
+            Err("not all dataclass fields were consumed".into())
+        );
+    }
+
+    #[test]
+    fn test_unread_mapping_values_are_rejected() {
+        use TestVisitor::ReadsKey;
+        assert_eq!(
+            run(c"{'a': 1}", map, ReadsKey),
+            Err("not all mapping entries were consumed".into())
+        );
+        assert_eq!(
+            run(c"Single(1)", map, ReadsKey),
+            Err("not all dataclass fields were consumed".into())
+        );
+    }
+
+    #[test]
+    fn test_visitor_errors_are_returned() {
+        let cases: [(&CStr, Entry); 10] = [
+            (c"[1, 2]", any),
+            (c"{'a': 1}", any),
+            (c"Single(1)", any),
+            (c"[1, 2]", seq),
+            (c"{1, 2}", seq),
+            (c"[1, 2]", tuple_struct),
+            (c"{'a': 1}", map),
+            (c"Single(1)", map),
+            (c"{'E': [1, 2]}", tuple_variant),
+            (c"{'E': {'a': 1}}", struct_variant),
+        ];
+        for (code, entry) in cases {
+            let result = run(code, entry, TestVisitor::Fails);
+            assert_eq!(result, Err("visitor failed".into()), "{code:?}");
+        }
+    }
+
+    #[test]
+    fn test_set_modified_during_deserialization() {
+        /// Reads one element, then grows the set it is iterating over.
+        struct GrowSet<'a, 'py>(&'a Bound<'py, PySet>);
+
+        impl<'de> de::Visitor<'de> for GrowSet<'_, '_> {
+            type Value = ();
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a set")
+            }
+
+            fn visit_seq<A: de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<(), A::Error> {
+                seq.next_element::<de::IgnoredAny>()?;
+                self.0.add(3).unwrap();
+                Ok(())
+            }
+        }
+
+        Python::attach(|py| {
+            let set = PySet::new(py, [1, 2]).unwrap();
+            let mut de = Depythonizer::from_object(set.as_any());
+            let err = de::Deserializer::deserialize_seq(&mut de, GrowSet(&set)).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "RuntimeError: Set changed size during iteration"
+            );
         });
     }
 
