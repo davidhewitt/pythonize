@@ -434,7 +434,9 @@ impl<'a, 'py> PySequenceAccess<'a, 'py> {
         if self.index >= self.len {
             Ok(())
         } else {
-            Err(PythonizeError::msg("trailing elements in sequence"))
+            Err(PythonizeError::msg(
+                "not all sequence elements were consumed",
+            ))
         }
     }
 }
@@ -477,7 +479,7 @@ impl<'py> PySetAsSequence<'py> {
     /// Rejects elements the visitor did not consume, like `serde_json` does.
     fn end(mut self) -> Result<()> {
         match self.iter.next() {
-            Some(Ok(_)) => Err(PythonizeError::msg("trailing elements in sequence")),
+            Some(Ok(_)) => Err(PythonizeError::msg("not all set elements were consumed")),
             Some(Err(e)) => Err(e.into()),
             None => Ok(()),
         }
@@ -518,7 +520,7 @@ impl<'py> PyMappingAccess<'py> {
         if self.current_value.is_none() && self.items.next().is_none() {
             Ok(())
         } else {
-            Err(PythonizeError::msg("trailing entries in map"))
+            Err(PythonizeError::msg("not all mapping entries were consumed"))
         }
     }
 }
@@ -596,7 +598,9 @@ impl<'py> PyDataclassAccess<'py> {
         if self.current_name.is_none() && self.fields.next().is_none() {
             Ok(())
         } else {
-            Err(PythonizeError::msg("trailing entries in map"))
+            Err(PythonizeError::msg(
+                "not all dataclass fields were consumed",
+            ))
         }
     }
 }
@@ -1277,10 +1281,16 @@ class Point:
             let cases = [
                 (c"[1]", None),
                 (c"{'a': 1}", None),
-                (c"[1, 2]", Some("trailing elements in sequence")),
-                (c"{1, 2}", Some("trailing elements in sequence")),
-                (c"{'a': 1, 'b': 2}", Some("trailing entries in map")),
-                (c"Point(1, 2)", Some("trailing entries in map")),
+                (c"[1, 2]", Some("not all sequence elements were consumed")),
+                (c"{1, 2}", Some("not all set elements were consumed")),
+                (
+                    c"{'a': 1, 'b': 2}",
+                    Some("not all mapping entries were consumed"),
+                ),
+                (
+                    c"Point(1, 2)",
+                    Some("not all dataclass fields were consumed"),
+                ),
             ];
             for (code, expected_err) in cases {
                 let obj = py.eval(code, None, Some(&locals)).unwrap();
