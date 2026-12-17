@@ -430,7 +430,7 @@ impl<'a, 'py> PySequenceAccess<'a, 'py> {
     }
 
     /// Rejects elements the visitor did not consume, like `serde_json` does.
-    fn end(&mut self) -> Result<()> {
+    fn end(self) -> Result<()> {
         if self.index >= self.len {
             Ok(())
         } else {
@@ -475,7 +475,7 @@ impl<'py> PySetAsSequence<'py> {
     }
 
     /// Rejects elements the visitor did not consume, like `serde_json` does.
-    fn end(&mut self) -> Result<()> {
+    fn end(mut self) -> Result<()> {
         match self.iter.next() {
             Some(Ok(_)) => Err(PythonizeError::msg("trailing elements in sequence")),
             Some(Err(e)) => Err(e.into()),
@@ -514,7 +514,7 @@ impl<'py> PyMappingAccess<'py> {
     }
 
     /// Rejects elements the visitor did not consume, like `serde_json` does.
-    fn end(&mut self) -> Result<()> {
+    fn end(mut self) -> Result<()> {
         if self.items.next().is_none() {
             Ok(())
         } else {
@@ -592,7 +592,7 @@ impl<'py> PyDataclassAccess<'py> {
     }
 
     /// Rejects elements the visitor did not consume, like `serde_json` does.
-    fn end(&mut self) -> Result<()> {
+    fn end(mut self) -> Result<()> {
         match self.fields.next() {
             Some(Ok(_)) => Err(PythonizeError::msg("trailing entries in map")),
             Some(Err(e)) => Err(e.into()),
