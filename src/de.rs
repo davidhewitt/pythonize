@@ -1232,39 +1232,82 @@ point = Point(1, 2, 3)";
     }
 
     #[test]
-    fn test_unconsumed_input_is_rejected() {
-        /// Reads only the first element/entry, then stops.
-        struct TakeFirst;
-
-        impl<'de> Deserialize<'de> for TakeFirst {
-            fn deserialize<D: de::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
-                d.deserialize_any(TakeFirst)
-            }
+    fn test_visitor_errors_and_unconsumed_input() {
+        /// A visitor that fails right away, or reads one element/entry (or only one key) and stops.
+        #[derive(Clone, Copy, Debug)]
+        enum Probe {
+            Fail,
+            TakeOne,
+            TakeKey,
         }
 
-        impl<'de> de::Visitor<'de> for TakeFirst {
-            type Value = TakeFirst;
+        impl<'de> de::Visitor<'de> for Probe {
+            type Value = ();
 
             fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a sequence or map")
+                f.write_str("a sequence, map or enum")
             }
 
             fn visit_seq<A: de::SeqAccess<'de>>(
                 self,
                 mut seq: A,
-            ) -> std::result::Result<Self, A::Error> {
-                seq.next_element::<de::IgnoredAny>()?;
-                Ok(TakeFirst)
+            ) -> std::result::Result<(), A::Error> {
+                match self {
+                    Probe::Fail => Err(de::Error::custom("visitor failed")),
+                    Probe::TakeOne | Probe::TakeKey => {
+                        seq.next_element::<de::IgnoredAny>().map(drop)
+                    }
+                }
             }
 
             fn visit_map<A: de::MapAccess<'de>>(
                 self,
                 mut map: A,
-            ) -> std::result::Result<Self, A::Error> {
-                map.next_entry::<de::IgnoredAny, de::IgnoredAny>()?;
-                Ok(TakeFirst)
+            ) -> std::result::Result<(), A::Error> {
+                match self {
+                    Probe::Fail => Err(de::Error::custom("visitor failed")),
+                    Probe::TakeOne => map.next_entry::<de::IgnoredAny, de::IgnoredAny>().map(drop),
+                    Probe::TakeKey => map.next_key::<de::IgnoredAny>().map(drop),
+                }
+            }
+
+            fn visit_enum<A: de::EnumAccess<'de>>(
+                self,
+                data: A,
+            ) -> std::result::Result<(), A::Error> {
+                let (name, variant) = data.variant::<String>()?;
+                match name.as_str() {
+                    "Tuple" => de::VariantAccess::tuple_variant(variant, 2, self),
+                    _ => de::VariantAccess::struct_variant(variant, &[], self),
+                }
             }
         }
+
+        /// A `Deserializer` entry point to drive the probe through.
+        type Entry = fn(&mut Depythonizer<'_, '_>, Probe) -> Result<()>;
+        let any: Entry = |d, p| de::Deserializer::deserialize_any(d, p);
+        let seq: Entry = |d, p| de::Deserializer::deserialize_seq(d, p);
+        let tuple_struct: Entry = |d, p| de::Deserializer::deserialize_tuple_struct(d, "T", 2, p);
+        let map: Entry = |d, p| de::Deserializer::deserialize_map(d, p);
+        let enum_: Entry = |d, p| de::Deserializer::deserialize_enum(d, "E", &[], p);
+
+        const SEQUENCE: Option<&str> = Some("not all sequence elements were consumed");
+        const SET: Option<&str> = Some("not all set elements were consumed");
+        const MAPPING: Option<&str> = Some("not all mapping entries were consumed");
+        const DATACLASS: Option<&str> = Some("not all dataclass fields were consumed");
+        let cases: [(&CStr, Entry, Option<&str>); 11] = [
+            (c"[1]", any, None),
+            (c"{'a': 1}", any, None),
+            (c"[1, 2]", any, SEQUENCE),
+            (c"{'a': 1, 'b': 2}", any, MAPPING),
+            (c"Point(1, 2)", any, DATACLASS),
+            (c"[1, 2]", seq, SEQUENCE),
+            (c"{1, 2}", seq, SET),
+            (c"[1, 2]", tuple_struct, SEQUENCE),
+            (c"Point(1, 2)", map, DATACLASS),
+            (c"{'Tuple': [1, 2]}", enum_, SEQUENCE),
+            (c"{'Struct': {'a': 1, 'b': 2}}", enum_, MAPPING),
+        ];
 
         let code = c"\
 from dataclasses import dataclass
@@ -1273,34 +1316,73 @@ from dataclasses import dataclass
 class Point:
     x: int
     y: int
+
+@dataclass
+class Single:
+    x: int
 ";
 
         Python::attach(|py| {
             let locals = PyDict::new(py);
             py.run(code, None, Some(&locals)).unwrap();
-            let cases = [
-                (c"[1]", None),
-                (c"{'a': 1}", None),
-                (c"[1, 2]", Some("not all sequence elements were consumed")),
-                (c"{1, 2}", Some("not all set elements were consumed")),
-                (
-                    c"{'a': 1, 'b': 2}",
-                    Some("not all mapping entries were consumed"),
-                ),
-                (
-                    c"Point(1, 2)",
-                    Some("not all dataclass fields were consumed"),
-                ),
-            ];
-            for (code, expected_err) in cases {
+            for (code, entry, unconsumed) in cases {
                 let obj = py.eval(code, None, Some(&locals)).unwrap();
-                let result = depythonize::<TakeFirst>(&obj);
+                for (probe, expected) in [
+                    (Probe::Fail, Some("visitor failed")),
+                    (Probe::TakeOne, unconsumed),
+                ] {
+                    let result = entry(&mut Depythonizer::from_object(&obj), probe);
+                    assert_eq!(
+                        result.err().map(|e| e.to_string()).as_deref(),
+                        expected,
+                        "{code:?} with {probe:?}"
+                    );
+                }
+            }
+
+            // A key whose value was never read also counts as unconsumed.
+            for (code, expected) in [(c"{'a': 1}", MAPPING), (c"Single(1)", DATACLASS)] {
+                let obj = py.eval(code, None, Some(&locals)).unwrap();
+                let result = any(&mut Depythonizer::from_object(&obj), Probe::TakeKey);
                 assert_eq!(
                     result.err().map(|e| e.to_string()).as_deref(),
-                    expected_err,
+                    expected,
                     "{code:?}"
                 );
             }
+        });
+    }
+
+    #[test]
+    fn test_set_modified_during_deserialization() {
+        /// Reads one element, then grows the set it is iterating over.
+        struct GrowSet<'a, 'py>(&'a Bound<'py, PySet>);
+
+        impl<'de> de::Visitor<'de> for GrowSet<'_, '_> {
+            type Value = ();
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a set")
+            }
+
+            fn visit_seq<A: de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<(), A::Error> {
+                seq.next_element::<de::IgnoredAny>()?;
+                self.0.add(3).unwrap();
+                Ok(())
+            }
+        }
+
+        Python::attach(|py| {
+            let set = PySet::new(py, [1, 2]).unwrap();
+            let mut de = Depythonizer::from_object(set.as_any());
+            let err = de::Deserializer::deserialize_seq(&mut de, GrowSet(&set)).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "RuntimeError: Set changed size during iteration"
+            );
         });
     }
 
